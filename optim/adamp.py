@@ -76,7 +76,7 @@ class AdamP(Optimizer):
             loss = closure()
 
         for group in self.param_groups:
-            project_channel = getattr(group, 'project_channel', False)
+            project_channel = group['project_channel']
             eps = group['eps']
             for p in group['params']:
                 if p.grad is None:

@@ -116,7 +116,8 @@ class EuclideanCodebook(nn.Module):
         self.embed.data[idx, :] = new_embed
 
         self.ema_embed.data[idx, :] = new_embed * self.ema_num_initial
-        self.ema_num[idx].fill_(self.ema_num_initial)
+        # not `self.ema_num[idx].fill_()`: indexing with a tensor returns a copy
+        self.ema_num[idx] = self.ema_num_initial
         return idx.size(0)
 
     def expire_codes_(self, batch_samples: Tensor) -> int:

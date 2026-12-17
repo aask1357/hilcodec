@@ -68,7 +68,7 @@ class Directories:
         lengths = {}
         for directory in directories_to_include:
             file_list = []
-            for root, _, files in os.walk(directory):
+            for root, _, files in os.walk(directory, followlinks=True):
                 root = Path(root)
                 
                 if is_directory_to_exclude(root, directories_to_exclude):

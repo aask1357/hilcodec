@@ -57,8 +57,8 @@ def plot_spectrogram_to_numpy(spectrogram):
     plt.tight_layout()
 
     fig.canvas.draw()
-    data = np.fromstring(fig.canvas.tostring_rgb(), dtype=np.uint8, sep='')
-    data = data.reshape(fig.canvas.get_width_height()[::-1] + (3,))
+    # tostring_rgb() was removed in matplotlib 3.10
+    data = np.array(fig.canvas.buffer_rgba())[:, :, :3]
     plt.close()
     return data
 
@@ -79,8 +79,8 @@ def plot_numpy(nparray: np.array, scale: str = "linear"):
     plt.tight_layout()
 
     fig.canvas.draw()
-    data = np.fromstring(fig.canvas.tostring_rgb(), dtype=np.uint8, sep='')
-    data = data.reshape(fig.canvas.get_width_height()[::-1] + (3,))
+    # tostring_rgb() was removed in matplotlib 3.10
+    data = np.array(fig.canvas.buffer_rgba())[:, :, :3]
     plt.close()
     return data
 

@@ -108,6 +108,8 @@ def run(rank, n_gpus, hps):
         
         # train
         train_dataset.shuffle(hp.seed + epoch)
+        # different clips for every rank and epoch, also after resuming
+        train_loader.generator.manual_seed((hp.seed + epoch) * n_gpus + rank)
         summary_train = wrapper.train_epoch(train_loader)
         
         # valid

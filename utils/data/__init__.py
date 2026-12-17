@@ -44,7 +44,7 @@ def get_dataset_dataloader(
     batch_size = getattr(hp, "batch_size", -1)
     num_workers = getattr(hp, "num_workers", -1)
     drop_last = getattr(hp, f"drop_last", False)
-    persistent_workers = getattr(hp, "persistent_worker", False)
+    persistent_workers = getattr(hp, "persistent_workers", False)
     if mode == "valid":
         hp_valid = getattr(hps, "valid", {})
         batch_size = getattr(hp_valid, "batch_size", batch_size)
@@ -63,23 +63,36 @@ def get_dataset_dataloader(
         batch_size = getattr(hp_pesq, "batch_size", getattr(hp, "pesq_batch_size", -1))
         num_workers = getattr(hp_pesq, "num_workers", num_workers)
         drop_last = False
-        persistent_workers = getattr(hp_pesq, "persistent_worker", persistent_workers)
+        persistent_workers = getattr(hp_pesq, "persistent_workers", persistent_workers)
         # set segment_size to None
         segment_size = getattr(hps.data, "segment_size", None)
         hps.data["segment_size"] = None
     elif mode != "train":
         raise ValueError(f"Unknown dataset mode: {mode}")
 
+    if num_workers <= 0:
+        persistent_workers = False      # DataLoader raises an error otherwise
+    if mode == "train" and _Dataset is not DirectoriesDataset:
+        # Persistent workers keep their own copy of the dataset, so they wouldn't see
+        # dataset.shuffle() and every epoch would have the same order.
+        # DirectoriesDataset draws files at random and doesn't need shuffle().
+        persistent_workers = False
+
     dataset = _Dataset(hps.data, keys, textprocessor=textprocessor,
                        mode=mode, batch_size=batch_size*n_gpus, verbose=(rank==0))
+    # Workers are seeded from this generator. Every rank sets the same global seed,
+    # so without a rank-dependent generator DirectoriesDataset (which ignores the
+    # sampler's index and draws files at random) returns the same clips on all GPUs.
+    generator = torch.Generator()
+    generator.manual_seed(getattr(hp, "seed", 0) * n_gpus + rank)
     sampler = DistributedSampler(
         dataset, num_replicas=n_gpus, rank=rank, shuffle=False,
         drop_last=drop_last)
     dataloader = DataLoader(
         dataset, batch_size=batch_size, shuffle=False, sampler=sampler,
         num_workers=num_workers, collate_fn=_collate, worker_init_fn=seed_worker,
-        persistent_workers=persistent_workers,
-        pin_memory=getattr(hp, "pip_memory", False)
+        persistent_workers=persistent_workers, generator=generator,
+        pin_memory=getattr(hp, "pin_memory", False)
     )
 
     if mode == "pesq" or mode == "infer":
