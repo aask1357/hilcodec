@@ -19,6 +19,7 @@ from functional import mel_spectrogram
 from optim import get_optimizer, get_scheduler
 from utils import plot_param_and_grad, clip_grad_norm_local
 from utils.data import get_dataset_dataloader
+from utils.ddp_hook import fp16_allreduce_hook
 from utils.terminal import clear_current_line
 
 from .models import HILCodec
@@ -116,6 +117,9 @@ class ModelWrapper(AudioModelWrapper):
                 self.disc = DDP(self.disc, device_ids=[rank], broadcast_buffers=False,
                                 gradient_as_bucket_view=True,
                                 static_graph=True)
+                if getattr(hp, "fp16_allreduce", False):
+                    self.model.register_comm_hook({}, fp16_allreduce_hook)
+                    self.disc.register_comm_hook({}, fp16_allreduce_hook)
                 self._module = self.model.module
                 self._disc = self.disc.module
             self.scaler_g = GradScaler(init_scale=2.0**10, enabled=self.fp16_g)
@@ -277,7 +281,8 @@ class ModelWrapper(AudioModelWrapper):
                 self.scaler_d.update()
             self.balancer.add_loss({"vq": loss_vq, "d": loss_d}, batch_size)
 
-            if self.rank == 0:
+            # .item() in print() waits for the GPU, so don't print at every iteration
+            if self.rank == 0 and (idx % 10 == 0 or idx == max_items):
                 print(
                     f"\rEpoch {self.epoch} - "
                     f"Train {idx:{padding}d}/{max_items} ({idx/max_items*100:>4.1f}%)"

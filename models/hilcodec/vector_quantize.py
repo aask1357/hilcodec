@@ -131,14 +131,21 @@ class EuclideanCodebook(nn.Module):
         return self.replace(batch_samples, mask=expired_codes)
 
     @torch.no_grad()
-    def forward(self, x: Tensor) -> tp.Tuple[Tensor, int, Tensor]:
+    def quantize(self, x: Tensor) -> tp.Tuple[Tensor, Tensor, tp.Optional[Tensor], Tensor]:
+        """Quantize with the current codebook, without updating it.
+        Returns:
+            quantize: [Batch, Time, Channel]
+            embed_ind: [Batch, Time]
+            stats: (training only) usage count & sum of inputs of every code,
+                [codebook_size + codebook_size x Channel]. Input of `ema_update_`.
+            flatten: [Batch x Time, Channel]. Input of `expire_codes_`."""
         # x.dtype: float16 / embed.dtype: float32 / device: cuda{rank}
         shape, dtype = x.shape, self.embed.dtype
         flatten = rearrange(x, '... d -> (...) d')      # [Batch x Time, Channel]
-        embed = self.embed.t()                          # [Channel, codebook_size]
 
         if not self.initted:
             self.init_embed_(flatten)
+        embed = self.embed.t()                          # [Channel, codebook_size]
 
         # distance: [Batch x Time, codebook_size]
         # distance[i,j] = ||flatten[i, :] - embed[:, j||^2_2 = sum_c{(flatten[i,c]-embed[c,j])^2}
@@ -149,32 +156,61 @@ class EuclideanCodebook(nn.Module):
         )
 
         embed_ind = distance.min(dim = -1).indices      # [Batch x Time]
-        embed_onehot = F.one_hot(embed_ind, self.codebook_size).type(dtype)     # [Batch x Time, codebook_size]
-        embed_ind = embed_ind.view(*shape[:-1])         # [Batch, Time]
-        quantize = F.embedding(embed_ind, self.embed)   # [Batch, Time, Channel]
-
+        stats = None
         if self.training:
             with autocast("cuda", enabled=False):
+                embed_onehot = F.one_hot(embed_ind, self.codebook_size).type(dtype)     # [Batch x Time, codebook_size]
                 num_curr = embed_onehot.sum(dim=0)              # [codebook_size]
                 embed_curr = embed_onehot.t() @ flatten.float() # [codebook_size, Channel]
-                if self.distributed:
-                    # Concatenate multiple tensors before all_reduce for speedup
-                    codebook_size, channel = embed_curr.shape
-                    bucket = torch.cat([num_curr, embed_curr.view(-1)])
-                    dist.all_reduce(bucket)
-                    num_curr = bucket[:codebook_size]
-                    embed_curr = bucket[codebook_size:].reshape(codebook_size, channel)
+                stats = torch.cat([num_curr, embed_curr.view(-1)])
+        embed_ind = embed_ind.view(*shape[:-1])         # [Batch, Time]
+        quantize = F.embedding(embed_ind, self.embed)   # [Batch, Time, Channel]
+        return quantize, embed_ind, stats, flatten
 
-                ema_inplace(self.ema_num, num_curr, self.decay)
-                ema_inplace(self.ema_embed, embed_curr, self.decay)
+    @torch.no_grad()
+    def ema_update_(self, stats: Tensor) -> None:
+        """stats: from `quantize`, summed over the ranks"""
+        num_curr = stats[:self.codebook_size]
+        embed_curr = stats[self.codebook_size:].view_as(self.ema_embed)
+        ema_inplace(self.ema_num, num_curr, self.decay)
+        ema_inplace(self.ema_embed, embed_curr, self.decay)
+        self.embed.data.copy_(self.ema_embed / self.ema_num.unsqueeze(1))
 
-                embed_normalized = self.ema_embed / self.ema_num.unsqueeze(1)
-                self.embed.data.copy_(embed_normalized)
-                num_replace = self.expire_codes_(flatten)
-        else:
-            num_replace = 0
-
+    def forward(self, x: Tensor) -> tp.Tuple[Tensor, int, Tensor]:
+        quantize, embed_ind, stats, flatten = self.quantize(x)
+        num_replace = 0
+        if self.training:
+            num_replace = update_codebooks([self], [stats], [flatten])[0]
         return quantize, num_replace, embed_ind
+
+
+@torch.no_grad()
+def update_codebooks(
+    codebooks: tp.Sequence[EuclideanCodebook],
+    stats: tp.List[Tensor],
+    flattens: tp.List[Tensor]
+) -> tp.List[int]:
+    """Update all codebooks with a single all_reduce and a single GPU->CPU sync.
+    Every sync point makes all GPUs wait for the slowest one, so doing this once per
+    codebook is slow. The result is the same, because a codebook is updated only after
+    it has been used, and the other codebooks don't depend on the updated values."""
+    if codebooks[0].distributed:
+        bucket = torch.cat(stats)
+        dist.all_reduce(bucket)
+        stats = bucket.split([s.numel() for s in stats])
+    for codebook, stat in zip(codebooks, stats):
+        codebook.ema_update_(stat)
+
+    num_replaces = [0] * len(codebooks)
+    if codebooks[0].ema_num_threshold == 0.0:
+        return num_replaces
+    expired = torch.stack([
+        torch.any(codebook.ema_num < codebook.ema_num_threshold) for codebook in codebooks
+    ]).tolist()
+    for idx, (codebook, flatten) in enumerate(zip(codebooks, flattens)):
+        if expired[idx]:
+            num_replaces[idx] = codebook.expire_codes_(flatten)
+    return num_replaces
 
 
 class ResidualVQ(nn.Module):
@@ -208,7 +244,7 @@ class ResidualVQ(nn.Module):
         else:
             residual = x.detach()
         num_replaces = np.zeros(len(self.layers), dtype=np.int64)
-        indices = []
+        indices, stats, flattens = [], [], []
 
         if n is not None:
             assert 1 <= n <= len(self.layers), \
@@ -220,15 +256,18 @@ class ResidualVQ(nn.Module):
             high = len(self.layers)
 
         for idx, layer in enumerate(self.layers[:high]):
-            quantized, num_replace, index = layer(residual)
-            num_replaces[idx] = num_replace
+            quantized, index, stat, flatten = layer.quantize(residual)
             indices.append(index)
+            stats.append(stat)
+            flattens.append(flatten)
             residual = residual - quantized
             if idx == 0:
                 quantized_out = quantized
             else:
                 quantized_out = quantized_out + quantized
         quantized_out: Tensor
+        if self.training:
+            num_replaces[:high] = update_codebooks(self.layers[:high], stats, flattens)
         
         if not self.channel_last:
             quantized_out = quantized_out.transpose(1, 2)    # [B, T, C] -> [B, C, T]
