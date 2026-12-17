@@ -3,6 +3,24 @@ Official code for the paper "HILCodec: High Fidelity and Lightweight Neural Audi
 \[[paper](https://arxiv.org/abs/2405.04752)\] \[[samples](https://aask1357.github.io/hilcodec/)\]
 
 # Updates
+## 2026-12-17: Training bug fixes and speedup
+We fixed several bugs in the training code and made multi-GPU training faster.  
+The provided ONNX models and PyTorch checkpoints are not changed, and you can resume training from existing checkpoints.
+
+**Bug fixes**
+- **Duplicate training data:** when training with multiple GPUs, every GPU loaded the same audio clips, so a batch had only `batch_size` different clips instead of `batch_size` x (number of GPUs). Now every GPU loads different clips, and resumed training does not repeat the clips of the first epochs.
+- **Codebook replacement:** when an unused code was replaced, its usage count was not reset. The new code could get a wrong scale at the next update and be replaced again and again.
+- **Ignored options:** `persistent_workers` and `pin_memory` in the config files, and `project_channel` of AdamP, had no effect. Now they work.
+- **Symbolic links:** `directories_to_include` now also finds audio files in symbolically linked directories.
+- **Matplotlib:** training no longer crashes with matplotlib 3.10 or later.
+
+**Speedup**
+- AdamP updates all parameters in batches instead of one by one. The update rule is the same. Use `foreach: False` in `optimizer_kwargs` for the previous implementation.
+- All codebooks are updated with a single synchronization between GPUs.
+- The training progress is printed every 10 iterations.
+- (Optional) `train.fp16_allreduce: True` sends gradients between GPUs in fp16 instead of fp32. It is off by default.
+- On our server (6 x Quadro RTX 8000), training became about 1.7x faster (1.50 -> 2.58 iterations/s). This includes `fp16_allreduce` and the environment variable `NCCL_P2P_DISABLE=1`, which helps only on some servers.
+
 ## 2026-12-17: Streaming decoder bug fix
 We fixed a bug in the streaming decoder that lowered the output quality of the ONNX models.
 - **What was wrong:** the decoder in `models/hilcodec/streaming.py` did not pass the block index to its residual blocks, so their input scale (`pre_scale`) was always 1 instead of the values used in training (1, 0.866, 0.775).
@@ -14,6 +32,7 @@ We tested under:
 - CUDA=10.2, torch=1.12
 - CUDA=11.7, torch=1.13
 - CUDA=11.8, torch=2.5
+- CUDA=12.9, torch=2.9
 
 It may work in other environments, but not guaranteed.
 
