@@ -2,6 +2,13 @@
 Official code for the paper "HILCodec: High Fidelity and Lightweight Neural Audio Codec".  
 \[[paper](https://arxiv.org/abs/2405.04752)\] \[[samples](https://aask1357.github.io/hilcodec/)\]
 
+# Updates
+## 2026-12-17: Streaming decoder bug fix
+We fixed a bug in the streaming decoder that lowered the output quality of the ONNX models.
+- **What was wrong:** the decoder in `models/hilcodec/streaming.py` did not pass the block index to its residual blocks, so their input scale (`pre_scale`) was always 1 instead of the values used in training (1, 0.866, 0.775).
+- **What was affected:** `onnx/hil_speech_dec.onnx`, `onnx/hil_music_dec.onnx`, and any ONNX decoder exported with the old code. Training, PyTorch checkpoints, and the encoder and quantizer ONNX files were not affected.
+- **What to do:** pull the latest code and use the updated `*_dec.onnx` files. If you exported your own model, export the decoder again using `scripts/HILCodec Onnx.ipynb`. You don't need to retrain, and bitstreams encoded with the old files can be decoded with the new decoder.
+
 # Environment
 We tested under:
 - CUDA=10.2, torch=1.12
