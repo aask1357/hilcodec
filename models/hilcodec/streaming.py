@@ -579,7 +579,7 @@ class Decoder(nn.Module):
                     activation=activation, activation_params=activation_params,
                     norm=norm, compress=compress,
                     act_all=act_all, expansion=expansion, groups=groups,
-                    bias=bias, res_scale=res_scale
+                    bias=bias, res_scale=res_scale, idx=j
                 )]
             self.blocks.append(nn.ModuleList(blocks))
             mult //= 2
